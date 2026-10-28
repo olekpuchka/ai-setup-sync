@@ -1,0 +1,7 @@
+version: 2
+updates:
+  # Proposes new major versions of the actions the release workflow uses.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
