@@ -40,8 +40,10 @@ npm run compile
 2. Press **F5** — this launches an **Extension Development Host** window with the extension loaded.
 3. Open any folder in the dev host to trigger a sync.
 
-Changes to TypeScript source require a recompile (`npm run compile`, or `npm run watch` to rebuild
-on save) and a reload of the dev host (**Ctrl+R** / **Cmd+R** in the dev host window).
+Changes to TypeScript source require a rebuild (`npm run compile`, or `npm run watch` to rebuild
+on save) and a reload of the dev host (**Ctrl+R** / **Cmd+R** in the dev host window). Both bundle
+with esbuild, which doesn't type-check, so both also run `tsc`: `compile` stops on a type error, and
+`watch` reports them as you save. `npm run lint` type-checks on its own (packaging runs it too).
 
 ## Project structure
 
@@ -66,8 +68,10 @@ extension/
 │   ├── output.ts         — Output channel wrapper
 │   └── uninstall.ts      — vscode:uninstall hook (plain Node, no VS Code API)
 ├── media/                — extension icon and README assets
+├── esbuild.mjs           — bundles extension.ts and uninstall.ts into dist/
+├── check-uninstall.mjs   — runs the bundled uninstall hook in plain Node (part of npm run package)
 ├── package.json          — manifest, contributes, settings, commands
-└── tsconfig.json
+└── tsconfig.json         — type-checking only (npm run lint)
 ```
 
 The high-level flow these modules implement is diagrammed in the

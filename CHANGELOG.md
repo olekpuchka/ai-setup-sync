@@ -4,6 +4,16 @@ All notable changes to the **AI Setup Sync** extension are documented here.
 
 ---
 
+## [1.8.8] — 2026-10-28
+
+### Changed
+
+- **Disabled in virtual workspaces** — in vscode.dev and GitHub Repositories there is no real file system or local git repository, so a sync would have written the synced files into the remote repository itself, with no git exclude to hide them. The extension now stays off there. Local folders, Remote SSH, WSL, Dev Containers, and Codespaces are unaffected.
+- **Smaller, faster-loading package** — the extension now ships as a single bundled file instead of 34 compiled modules, so it loads faster and the download is smaller. Nothing about how it syncs changes.
+- **Updated build and release tooling** — `ovsx` 1.3 and GitHub Actions v7, plus fixes for development-only dependency advisories. Nothing in the installed extension changes.
+
+---
+
 ## [1.8.7] — 2026-10-07
 
 ### Fixed

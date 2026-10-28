@@ -2,7 +2,7 @@
   "name": "ai-setup-sync",
   "displayName": "AI Setup Sync",
   "description": "Syncs AI setup files and MCP configs (Claude Code, Copilot, Cursor, Codex, Antigravity and more) from a GitHub repo into every project automatically.",
-  "version": "1.8.7",
+  "version": "1.8.8",
   "publisher": "olekpuchka",
   "author": {
     "name": "Olek Puchka"
@@ -45,6 +45,10 @@
     "onStartupFinished"
   ],
   "capabilities": {
+    "virtualWorkspaces": {
+      "supported": false,
+      "description": "Syncs write files into the project and manage its local git exclude, which need a real file system and git repository. In a virtual workspace (such as vscode.dev or GitHub Repositories) they would instead write into the remote repository."
+    },
     "untrustedWorkspaces": {
       "supported": "limited",
       "description": "Sync source and the post-sync command are only honored in trusted workspaces, so a cloned repository cannot repoint the sync or execute a command from its workspace settings until you trust it.",
@@ -147,18 +151,18 @@
   "scripts": {
     "vscode:prepublish": "npm run package",
     "vscode:uninstall": "node ./dist/uninstall.js",
-    "clean": "rm -rf dist",
-    "compile": "tsc -p ./",
-    "watch": "tsc -watch -p ./",
-    "package": "npm run clean && cp ../CHANGELOG.md . && cp ../LICENSE ./LICENSE.md && tsc -p ./ && npm run check:uninstall",
+    "compile": "npm run lint && node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "package": "cp ../CHANGELOG.md . && cp ../LICENSE ./LICENSE.md && npm run lint && node esbuild.mjs --production && npm run check:uninstall",
     "lint": "tsc -p ./ --noEmit",
     "vsce:package": "vsce package --no-dependencies --out /tmp/ai-setup-sync.vsix",
-    "check:uninstall": "node -e \"require('./dist/cleanup.js'); require('./dist/registry.js')\""
+    "check:uninstall": "node check-uninstall.mjs"
   },
   "devDependencies": {
     "@types/node": "24.x",
     "@types/vscode": "1.125.0",
     "@vscode/vsce": "^4.0.0",
+    "esbuild": "^0.28.2",
     "ovsx": "^1.3.0",
     "typescript": "^7.0.2"
   }

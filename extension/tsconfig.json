@@ -7,9 +7,11 @@
     "lib": [
       "ES2024"
     ],
-    "outDir": "dist",
-    "rootDir": "src",
-    "sourceMap": true,
+    // Type-checking only; esbuild.mjs builds dist/.
+    "noEmit": true,
+    // esbuild compiles each file on its own, so flag what that can't handle (const enums
+    // across files, re-exported types without `export type`).
+    "isolatedModules": true,
     "strict": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
@@ -20,9 +22,5 @@
   },
   "include": [
     "src/**/*.ts"
-  ],
-  "exclude": [
-    "node_modules",
-    "dist"
   ]
 }

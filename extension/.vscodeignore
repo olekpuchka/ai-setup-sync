@@ -1,9 +1,11 @@
-.vscode/**
-src/**
-node_modules/**
-**/*.ts
-**/*.map
-tsconfig.json
-.gitignore
-.vscodeignore
-**/.DS_Store
+# Allowlist: exclude everything, then re-include only what the VSIX ships, so a new dev script
+# or config file can't end up in a published version unnoticed. Patterns name file types, not
+# whole folders: vsce lets a re-include override any later exclude, so `!media/**` would also
+# ship stray files like .DS_Store, and `!dist/**` a dev build's source maps.
+**
+!dist/*.js
+!media/**/*.{png,svg,gif,jpg,jpeg,webp}
+!package.json
+!README.md
+!CHANGELOG.md
+!LICENSE.md

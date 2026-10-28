@@ -477,6 +477,10 @@ Yes to all three — each needs a GitHub token; see
 That's the point. Everyone installs the extension and points at the same repo; merge a change and it
 reaches every project on the next sync.
 
+**Does it work over Remote SSH, WSL, Dev Containers, or Codespaces?**
+Yes — it runs where the project's files are. It's disabled in virtual workspaces (vscode.dev and
+GitHub Repositories), which have no real file system or local git repository for it to manage.
+
 ## Support
 
 Bug reports, questions, and feature requests go to
