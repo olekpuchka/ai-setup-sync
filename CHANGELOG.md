@@ -4,6 +4,20 @@ All notable changes to the **AI Setup Sync** extension are documented here.
 
 ---
 
+## [1.8.9] — 2026-12-13
+
+### Fixed
+
+- **No more false "modified locally" prompts after a push** — right after you pushed to your setup repository, a sync could receive an older cached copy of a changed file (GitHub caches raw files for a few minutes), write it, and on the next sync ask whether to keep "your" edits to a file you never touched. Every download is now checked against the version the repository lists, and a stale or missing copy is fetched again at the exact current commit. A file that changes in the repository while a sync is running is picked up by the next sync instead.
+- **"Keep mine" choices are kept when an overwrite fails** — if a download failed while applying your conflict choices, decisions already made could be lost and edited files could disappear from Source Control until the next sync. Both are now saved before the error is reported.
+- **Clearer messages for failures that fix themselves** — files that will sync on the next attempt now show a warning instead of an error.
+
+### Changed
+
+- **Updated build and release tooling** — `@vscode/vsce` 4.1.1 and `ovsx` 1.5, plus fixes for development-only dependency advisories. Nothing in the installed extension changes.
+
+---
+
 ## [1.8.8] — 2026-10-28
 
 ### Changed

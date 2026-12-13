@@ -88,7 +88,9 @@ changed and doesn't count against GitHub's rate limit.
 
 **Sync state** — stored per workspace folder in `context.globalState`. It holds the last-synced
 blob SHA for every tracked file (used to distinguish "unmodified since last sync" from "locally
-edited"), the tree ETag for 304 caching, and the full repository URL (`repoUrl`) to detect when the
+edited") — the SHA of the bytes actually written, which is the tree's SHA except in the rare cases
+described under *Verified downloads* — the tree ETag for 304 caching, the paths that are symlinks
+(so the 304 path, which has no tree, can treat them like the full path does), and the full repository URL (`repoUrl`) to detect when the
 configured repo changes. Every file seen in a sync — including ones already up to date — is
 recorded so the restore path can detect local deletions.
 
@@ -127,6 +129,16 @@ unchanged since it was last hashed this session. That is only safe because the w
 file's entry on every change it sees (`forgetHash`); the cache is in memory, so a new session
 reads everything. A cached SHA never authorizes an unprompted overwrite on its own — the
 full-tree path re-reads those files first.
+
+**Verified downloads** — files are fetched by path at the branch, which can return a different
+version than the tree listed: raw.githubusercontent.com caches by branch for up to 5 minutes, and a
+push can land between the tree request and a download. `downloadVerified` (`sync.ts`) checks every
+download against the tree's blob SHA; on a mismatch or 404 it resolves the branch's commit SHA (one
+API request per folder sync) and refetches at that commit, which no cache can serve stale. A file
+that changed mid-sync throws `DeferredFileError` and retries on the next sync. If the commit can't
+be resolved, the download is written unconfirmed and the ETag is skipped so the next sync checks
+again. Symlinks are exempt: GitHub serves the target's content, which never matches the link's
+tree SHA, so they are written and recorded under the tree SHA as before.
 
 ## Testing your changes
 

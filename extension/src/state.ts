@@ -20,6 +20,12 @@ export interface SyncState {
    */
   managedSetKey?: string;
   /**
+   * Repo paths that are symlinks (git mode 120000), from the last full tree. The 304 path builds
+   * entries from `files` alone, so this is how it knows to treat them as the full path does.
+   * Absent only in state written before it existed, which forces one full sync.
+   */
+  symlinks?: string[];
+  /**
    * Paths the user said "Keep mine" on. Stored as { localSha, repoSha } so we
    * can suppress re-prompts even across full-tree syncs, as long as neither the local
    * file nor the upstream file has changed since the user's decision.

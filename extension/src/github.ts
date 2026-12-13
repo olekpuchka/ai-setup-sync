@@ -8,6 +8,8 @@ export interface TreeEntry {
   sha: string;
   /** "blob" for files, "tree" for directories. */
   type: string;
+  /** Git file mode, e.g. "100644"; "120000" is a symlink. Absent for entries rebuilt from saved state. */
+  mode?: string;
 }
 
 export interface RepoRef {
@@ -385,6 +387,59 @@ export async function getRawFile(
     requestHeaders = {};
   }
   return fetchRaw(url, requestHeaders, path);
+}
+
+/** A SHA-1 or SHA-256 commit id. */
+const COMMIT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/**
+ * Resolves `ref` (branch, tag, or SHA) to the commit SHA it currently points at. One small API
+ * request; a raw fetch at the returned SHA can't be served stale, since the path never changes.
+ * Follows redirects (a renamed repository) the way getJson does.
+ */
+export async function getCommitSha({ repo, ref, token, url: repoUrl }: RepoRef): Promise<string> {
+  let url = `${apiBase(repoUrl)}/repos/${encodeRepoSlug(repo)}/commits/${encodeURIComponent(ref)}`;
+  let headersToSend: Record<string, string> = {
+    Accept: "application/vnd.github.sha",
+    "X-GitHub-Api-Version": "2022-11-28",
+    ...authHeaders(token),
+  };
+  let res = await requestWithRetry(url, headersToSend);
+  for (let redirectsLeft = 3; res.status >= 301 && res.status <= 308 && res.headers["location"] && redirectsLeft > 0; redirectsLeft--) {
+    const nextUrl = new URL(String(res.headers["location"]), url).toString();
+    // Never forward credentials to a host we didn't authenticate to.
+    if (!sameOrigin(url, nextUrl)) {
+      headersToSend = Object.fromEntries(Object.entries(headersToSend).filter(([k]) => k.toLowerCase() !== "authorization"));
+    }
+    url = nextUrl;
+    res = await requestWithRetry(url, headersToSend);
+  }
+  const { status, body, headers } = res;
+  if (status >= 301 && status <= 308) {
+    throw new ConfigError(
+      `The repository may have been renamed or moved. Update the repository URL in extension settings.`
+    );
+  }
+  if (status === 401) {
+    throw new ConfigError(`GitHub token is invalid or expired.`, true);
+  }
+  if (status === 403 || status === 429) {
+    throw rateLimitError(headers);
+  }
+  let sha = body.toString("utf8").trim();
+  if (status >= 200 && status < 300 && !COMMIT_SHA.test(sha)) {
+    // Some GitHub Enterprise Server versions and proxies ignore the SHA media type and send the
+    // full commit JSON instead.
+    try {
+      sha = String(JSON.parse(sha)?.sha ?? "");
+    } catch {
+      // Not JSON either — reported below.
+    }
+  }
+  if (status < 200 || status >= 300 || !COMMIT_SHA.test(sha)) {
+    throw new HttpError(status, `Could not resolve "${ref}" to a commit (HTTP ${status}).`);
+  }
+  return sha;
 }
 
 /**

@@ -260,13 +260,24 @@ function handleSyncError(err: unknown, interactive: boolean): void {
     // the next sync retries automatically. Transient 5xx get an explicitly calmer message.
     const n = err.count;
     const s = n === 1 ? "" : "s";
+    const allDeferred = n > 0 && err.deferredCount === n;
     const allTransient = n > 0 && err.transientCount === n;
-    setStatus("error", allTransient ? "GitHub temporarily unavailable" : `${n} file${s} failed to sync`);
+    const allRetryable = n > 0 && err.transientCount + err.deferredCount === n;
+    setStatus(
+      "error",
+      allRetryable && !allTransient ? "Some files will sync next time" : allTransient ? "GitHub temporarily unavailable" : `${n} file${s} failed to sync`
+    );
     if (interactive) {
-      const text = allTransient
+      const text = allDeferred
+        ? `AI Setup Sync: ${n} file${s} couldn't be confirmed as the latest version — they'll sync on the next attempt. See the log for details.`
+        : allTransient
         ? `AI Setup Sync: GitHub returned a temporary error for ${n} file${s} — they'll sync automatically on the next attempt.`
+        : allRetryable
+        ? `AI Setup Sync: ${n} file${s} couldn't be synced this time — they'll sync automatically on the next attempt.`
         : `AI Setup Sync: ${n} file${s} couldn't be synced. They'll retry on the next sync — see the log for details.`;
-      void vscode.window.showErrorMessage(text, "Show Log").then((choice) => {
+      // Self-healing failures warn rather than alarm.
+      const show = allRetryable ? vscode.window.showWarningMessage : vscode.window.showErrorMessage;
+      void show(text, "Show Log").then((choice) => {
         if (choice) {
           showOutput();
         }

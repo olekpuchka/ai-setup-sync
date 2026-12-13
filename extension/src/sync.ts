@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import { gitBlobSha } from "./blobSha";
-import { getRawFile, getTree, RepoRef, TreeEntry, ConfigError, RateLimitError, HttpError } from "./github";
+import { getCommitSha, getRawFile, getTree, RepoRef, TreeEntry, ConfigError, RateLimitError, HttpError } from "./github";
 import { getState, saveState, SyncState, AckEntry, readAck } from "./state";
 import { computePatterns, computeWorktreePatterns, upsertBlock, stripBlock, MARKER_BEGIN } from "./gitignore";
 import { readRegistry, setWorkspaceFiles } from "./registry";
@@ -19,11 +19,26 @@ export class PartialSyncError extends Error {
   count: number;
   /** How many failures were transient 5xx gateway errors (likely to succeed on the next sync). */
   transientCount: number;
-  constructor(count: number, transientCount: number, message: string) {
+  /** How many files were deferred because the repository changed during the sync (see DeferredFileError). */
+  deferredCount: number;
+  constructor(count: number, transientCount: number, deferredCount: number, message: string) {
     super(message);
     this.name = "PartialSyncError";
     this.count = count;
     this.transientCount = transientCount;
+    this.deferredCount = deferredCount;
+  }
+
+  /** One error covering both, for a sync whose separate download phases each partly failed. */
+  static merge(a: PartialSyncError, b: PartialSyncError): PartialSyncError {
+    const detail = (e: PartialSyncError) => e.message.replace(/^\d+ file\(s\) failed to sync: /, "");
+    const count = a.count + b.count;
+    return new PartialSyncError(
+      count,
+      a.transientCount + b.transientCount,
+      a.deferredCount + b.deferredCount,
+      `${count} file(s) failed to sync: ${detail(a)}; ${detail(b)}`
+    );
   }
 }
 
@@ -60,7 +75,8 @@ async function parallelLimit<T>(
     if (typed) throw typed;
     const messages = errors.map((e) => (e instanceof Error ? e.message : String(e))).join("; ");
     const transientCount = errors.filter((e) => e instanceof HttpError && e.status >= 500).length;
-    throw new PartialSyncError(errors.length, transientCount, `${errors.length} file(s) failed to sync: ${messages}`);
+    const deferredCount = errors.filter((e) => e instanceof DeferredFileError).length;
+    throw new PartialSyncError(errors.length, transientCount, deferredCount, `${errors.length} file(s) failed to sync: ${messages}`);
   }
 }
 
@@ -212,17 +228,169 @@ function validateRepoPath(p: string): void {
   }
 }
 
-/** Downloads a repo file and writes it to a workspace-relative path, creating parent dirs. */
+/**
+ * A file whose current version couldn't be confirmed this sync — the repository changed during
+ * it, or the commit it's on couldn't be resolved. Only that file fails; the next sync retries it.
+ */
+export class DeferredFileError extends Error {
+  /** The file's bytes at the branch's current commit, if fetched — good enough to display, not to record. */
+  latest?: Buffer;
+  constructor(message: string, latest?: Buffer) {
+    super(message);
+    this.name = "DeferredFileError";
+    this.latest = latest;
+  }
+}
+
+/**
+ * The branch's commit SHA, resolved at most once per folder sync — a lasting failure included,
+ * so it isn't hit again by every remaining file. One extra API request when any download needs
+ * it; with a token every download is already an API request (the contents API), without one
+ * downloads come from raw.githubusercontent.com and this is the only API cost. Keyed on the RepoRef object syncFolder copies
+ * for its own use. Per folder, not per run: it must be resolved after that folder's tree was
+ * fetched, or a push between two folders' syncs would pin the refetch to a commit older than the
+ * tree — and an old cached file would then match it and be accepted (see downloadVerified).
+ */
+const commitShaByFolder = new WeakMap<RepoRef, Promise<string>>();
+
+function commitShaFor(repoRef: RepoRef): Promise<string> {
+  let sha = commitShaByFolder.get(repoRef);
+  if (!sha) {
+    sha = getCommitSha(repoRef);
+    const pending = sha;
+    // Observed by each caller. A transient failure (network, 5xx) is dropped so the next file
+    // retries rather than every file inheriting one blip; anything else — a rate limit, a ref
+    // GitHub rejects — would fail the same way again, so it stays cached for this folder sync.
+    pending.catch((err) => {
+      const transient = !(err instanceof RateLimitError || err instanceof ConfigError || (err instanceof HttpError && err.status < 500));
+      if (transient && commitShaByFolder.get(repoRef) === pending) {
+        commitShaByFolder.delete(repoRef);
+      }
+    });
+    commitShaByFolder.set(repoRef, sha);
+  }
+  return sha;
+}
+
+const SYMLINK_MODE = "120000";
+
+const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => Buffer.from(a.buffer, a.byteOffset, a.byteLength).equals(b);
+
+/**
+ * Downloads a repo file, guaranteeing its content has the blob SHA the tree reported.
+ *
+ * The path is fetched at the branch, so it can return a different version than the tree saw:
+ * raw.githubusercontent.com caches by branch for up to 5 minutes (a stale version, or a cached
+ * 404 for a newly added file), and a push can land between the tree request and the download.
+ * Writing those bytes while recording the tree's SHA would make the next sync read the file as
+ * locally edited and raise a false conflict prompt. So a mismatch or 404 is refetched at the
+ * branch's commit SHA, a path no cache can hold an older version of.
+ *
+ * A refetch identical to the first download is accepted even though it doesn't match: that's how
+ * GitHub serves the file, so it's stable, not stale. The caller records the SHA of what was
+ * written rather than the tree's, so the file reads as unedited later and a tree change
+ * re-downloads it like any other. Symlinks skip all of this and keep their tree SHA, as before.
+ */
+async function downloadVerified(repoRef: RepoRef, entry: TreeEntry): Promise<Downloaded> {
+  const { path: repoPath, sha: expectedSha } = entry;
+  let first: Buffer | undefined;
+  let firstSha: string | undefined;
+  try {
+    first = await getRawFile(repoRef, repoPath);
+    // A symlink's tree SHA hashes the link text, while GitHub serves the target's content (the
+    // contents API follows links) — they never match, so there's nothing to verify. Written and
+    // recorded under its tree SHA, as before this check existed.
+    if (entry.mode === SYMLINK_MODE) {
+      return { bytes: first, sha: expectedSha, confirmed: true };
+    }
+    firstSha = gitBlobSha(first);
+    if (firstSha === expectedSha) {
+      return { bytes: first, sha: firstSha, confirmed: true };
+    }
+  } catch (err) {
+    if (!(err instanceof HttpError && err.status === 404)) {
+      throw err;
+    }
+  }
+  const firstWasNotFound = first === undefined;
+  const retryLater = (why: string, latest?: Buffer) =>
+    new DeferredFileError(`${repoPath}: ${why} — it will sync next time.`, latest);
+  let commitSha: string;
+  try {
+    commitSha = await commitShaFor(repoRef);
+  } catch (err) {
+    // Problems the user must act on (a moved repository, SSO authorization) surface as usual.
+    if (err instanceof ConfigError || (err instanceof RateLimitError && err.isSso)) {
+      throw err;
+    }
+    const reason = err instanceof Error ? err.message : String(err);
+    if (first) {
+      // Can't confirm it, but there is a download: write it, as before this check existed. Its
+      // own SHA is recorded, so it never reads as a local edit, and `confirmed: false` makes the
+      // caller skip the ETag so the next sync checks it again.
+      log(`${repoPath}: couldn't confirm the download is the current version (${reason}) — syncing it as downloaded.`);
+      return { bytes: first, sha: firstSha!, confirmed: false };
+    }
+    // Nothing usable was downloaded. A lookup GitHub rejects outright would fail the same way on
+    // every sync, so it surfaces; a transient one or a rate limit waits for the next sync.
+    if (err instanceof HttpError && err.status < 500) {
+      throw err;
+    }
+    throw retryLater(`couldn't confirm its current version (${reason})`);
+  }
+  let pinned: Buffer;
+  try {
+    pinned = await getRawFile({ ...repoRef, ref: commitSha }, repoPath);
+  } catch (err) {
+    // With a token the refetch is an API request too: a rate limit defers this file like one on
+    // the commit lookup, rather than aborting the run.
+    if (err instanceof RateLimitError && !err.isSso) {
+      throw retryLater(`couldn't confirm its current version (${err.message})`);
+    }
+    // Found at the branch but not at the newer commit: a push deleted it mid-sync, so defer.
+    if (err instanceof HttpError && err.status === 404 && !firstWasNotFound) {
+      throw retryLater("it changed in the repository during the sync");
+    }
+    // Not found at the branch either: a real failure (a broken symlink, say), not a deferral.
+    throw err;
+  }
+  const pinnedSha = gitBlobSha(pinned);
+  if (pinnedSha === expectedSha) {
+    log(`${repoPath}: the first download was a cached older version — fetched the current one.`);
+    return { bytes: pinned, sha: pinnedSha, confirmed: true };
+  }
+  if (first && sameBytes(first, pinned)) {
+    log(`${repoPath}: GitHub serves content that differs from the tree's version (or a newer push) — synced what it serves.`);
+    return { bytes: pinned, sha: pinnedSha, confirmed: true };
+  }
+  throw retryLater("it changed in the repository during the sync", pinned);
+}
+
+/** A download, with the SHA to record for it in state. */
+interface Downloaded {
+  bytes: Buffer;
+  /** The written content's blob SHA — or a symlink's tree SHA, which it has always recorded. */
+  sha: string;
+  /** False when the content couldn't be checked against the tree; the caller must skip the ETag. */
+  confirmed: boolean;
+}
+
+/**
+ * Downloads a repo file and writes it to a workspace-relative path, creating parent dirs.
+ * Returns the SHA to record and whether the content was confirmed — callers record that SHA,
+ * not the tree's, since downloadVerified can accept bytes that differ from it.
+ */
 async function writeRepoFile(
   repoRef: RepoRef,
   root: vscode.Uri,
-  repoPath: string,
+  entry: TreeEntry,
   localPath: string
-): Promise<void> {
-  const bytes = await getRawFile(repoRef, repoPath);
+): Promise<Omit<Downloaded, "bytes">> {
+  const { bytes, sha, confirmed } = await downloadVerified(repoRef, entry);
   const fileUri = vscode.Uri.joinPath(root, localPath);
   await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(fileUri, ".."));
   await vscode.workspace.fs.writeFile(fileUri, bytes);
+  return { sha, confirmed };
 }
 
 /** Outcome of reading a file, keeping "not there" distinct from "there but unreadable". */
@@ -396,7 +564,9 @@ export async function syncFolder(
   workspaceFolder: vscode.WorkspaceFolder,
   options: SyncOptions
 ): Promise<SyncResult> {
-  const { repoRef, targetFolders, pathMappings } = options;
+  const { targetFolders, pathMappings } = options;
+  // A copy, so the commit SHA downloadVerified resolves is scoped to this folder's tree fetch.
+  const repoRef: RepoRef = { ...options.repoRef };
   // Sort once so every toLocalPath call in this sync run shares the same order.
   const sortedMappings: [string, string][] = Object.entries(pathMappings).sort((a, b) => b[0].length - a[0].length);
   const state = getState(context, workspaceFolder);
@@ -406,19 +576,35 @@ export async function syncFolder(
   // The in-session settings listener also clears the ETag, but it cannot see an edit made while
   // VS Code was closed — this check covers that.
   const currentManagedSetKey = managedSetKey(targetFolders, pathMappings);
-  const managedSetChanged = state.managedSetKey !== currentManagedSetKey;
+  // State from before symlinks were recorded can't tell the 304 path which files are symlinks:
+  // treat it like a changed managed set, so one full sync records them.
+  const pathsChanged = state.managedSetKey !== currentManagedSetKey;
+  const managedSetChanged = pathsChanged || state.symlinks === undefined;
   if (managedSetChanged && state.treeEtag) {
-    log(`${workspaceFolder.name}: synced paths changed since the last sync — doing a full refresh.`);
+    log(
+      pathsChanged
+        ? `${workspaceFolder.name}: synced paths changed since the last sync — doing a full refresh.`
+        : `${workspaceFolder.name}: refreshing once to record synced symlinks.`
+    );
   }
 
   const tree = await getTree(repoRef, managedSetChanged ? undefined : state.treeEtag);
+
+  // Rebuilds a tree entry from state for the 304 path, which has no tree to read modes from.
+  const symlinks304 = new Set(state.symlinks ?? []);
+  const entry304 = (path: string, sha: string): TreeEntry => ({
+    path,
+    sha,
+    type: "blob",
+    ...(symlinks304.has(path) ? { mode: SYMLINK_MODE } : {}),
+  });
 
   // Cheap short-circuit: a 304 means the repo tree is byte-identical to the last
   // sync (and the request didn't count against the GitHub rate limit). The repo
   // is unchanged — but a file may have been deleted locally (restore it) or
   // edited locally without the repo changing (prompt the user).
   if (tree.notModified) {
-    const missing: { repoPath: string; localPath: string }[] = [];
+    const missing: { repoPath: string; localPath: string; sha: string }[] = [];
     const locallyModified: PlannedFile[] = [];
     const acknowledgedLocalPaths = new Set<string>();
     let syncableCount = 0;
@@ -464,41 +650,74 @@ export async function syncFolder(
         continue;
       }
       if (probe.kind === "missing") {
-        missing.push({ repoPath, localPath });
+        missing.push({ repoPath, localPath, sha: lastSyncedSha });
         continue;
       }
       const localSha = probe.sha;
       if (localSha !== lastSyncedSha) {
         if (readAck(state.acknowledged, repoPath)?.localSha !== localSha) {
           // entry.sha == lastSyncedSha because the repo hasn't changed (304).
-          locallyModified.push({ entry: { path: repoPath, sha: lastSyncedSha, type: "blob" }, localPath, classification: "conflict" });
+          locallyModified.push({ entry: entry304(repoPath, lastSyncedSha), localPath, classification: "conflict" });
         } else {
           acknowledgedLocalPaths.add(localPath);
         }
       }
     }
 
-    // Restore missing files (re-fetch from raw — no API cost).
+    // Repo path -> SHA of what was actually written, where that isn't the SHA in state (see
+    // writeRepoFile). Must reach state even if a later download fails, or the next sync would
+    // compare the file against the wrong SHA and prompt about edits the user never made.
+    const shaFixes: Record<string, string> = {};
+    // A failed download is held until state and the exclude are saved, then rethrown — throwing
+    // straight away would drop the user's decisions from the conflict prompts below.
+    let syncError304: unknown;
+    // Set when a file was written without confirming it's the current version: don't reuse the ETag.
+    let unconfirmed304 = false;
+    // Errors the user must act on, which every later download would hit too.
+    const blocking = (err: unknown): boolean => err instanceof ConfigError || err instanceof RateLimitError;
+    // Keeps the error that matters most: a blocking one wins; two partial failures add up.
+    const holdError304 = (err: unknown): void => {
+      if (syncError304 instanceof PartialSyncError && err instanceof PartialSyncError) {
+        syncError304 = PartialSyncError.merge(syncError304, err);
+      } else if (syncError304 === undefined || (blocking(err) && !blocking(syncError304))) {
+        syncError304 = err;
+      }
+    };
+    const registryFiles304 = (): Record<string, string> => {
+      const localFiles: Record<string, string> = {};
+      const seenLp = new Set<string>();
+      for (const [repoPath, sha] of sortedStateEntries) {
+        const lp = toLocalPath(repoPath, sortedMappings);
+        validateLocalPath(lp);
+        if (!seenLp.has(lp)) {
+          seenLp.add(lp);
+          localFiles[lp] = shaFixes[repoPath] ?? sha;
+        }
+      }
+      return localFiles;
+    };
+
+    // Restore missing files.
     let addedCount = 0;
+    const restoredLocalPaths: string[] = [];
+    const overwrittenLocalPaths: string[] = [];
     if (missing.length > 0) {
-      let done = 0;
-      await parallelLimit(missing, DOWNLOAD_CONCURRENCY, async ({ repoPath, localPath }) => {
-        await writeRepoFile(repoRef, workspaceFolder.uri, repoPath, localPath);
-        options.onProgress?.(++done, missing.length);
-      });
-      addedCount = missing.length;
+      try {
+        await parallelLimit(missing, DOWNLOAD_CONCURRENCY, async ({ repoPath, localPath, sha }) => {
+          const written = await writeRepoFile(repoRef, workspaceFolder.uri, entry304(repoPath, sha), localPath);
+          if (written.sha !== sha) {
+            shaFixes[repoPath] = written.sha;
+          }
+          unconfirmed304 ||= !written.confirmed;
+          restoredLocalPaths.push(localPath);
+          options.onProgress?.(++addedCount, missing.length);
+        });
+      } catch (err) {
+        holdError304(err);
+      }
       // Keep registry + gitignore in sync after restore.
       try {
-        const localFiles: Record<string, string> = {};
-        const seenLp = new Set<string>();
-        for (const [repoPath, sha] of sortedStateEntries) {
-          const lp = toLocalPath(repoPath, sortedMappings);
-          validateLocalPath(lp);
-          if (!seenLp.has(lp)) {
-            seenLp.add(lp);
-            localFiles[lp] = sha;
-          }
-        }
+        const localFiles = registryFiles304();
         const managedPaths = Object.keys(localFiles);
         // Locally-modified files are already visible to git — keep them out of the exclude.
         const modifiedLocalPaths304 = new Set([...locallyModified.map((p) => p.localPath), ...acknowledgedLocalPaths]);
@@ -521,7 +740,10 @@ export async function syncFolder(
     let toOverwrite: typeof locallyModified = [];
     let toKeep: typeof locallyModified = [];
 
-    if (locallyModified.length > 0) {
+    // A configuration or rate-limit error will fail every download the same way, so don't ask
+    // the user to resolve conflicts whose overwrites can't happen; it's rethrown below.
+    const restoreBlocked = blocking(syncError304);
+    if (locallyModified.length > 0 && !restoreBlocked) {
       const resolution = await resolveConflicts(locallyModified, repoRef, workspaceFolder);
       wasDismissed = resolution.wasDismissed;
 
@@ -529,13 +751,20 @@ export async function syncFolder(
       toKeep = locallyModified.filter((p) => !resolution.shouldOverwrite(p.localPath));
 
       // Always write files the user approved, even if they escaped on a later file.
-      let done = 0;
-      await parallelLimit(toOverwrite, DOWNLOAD_CONCURRENCY, async (p) => {
-        await writeRepoFile(repoRef, workspaceFolder.uri, p.entry.path, p.localPath);
-        delete newAcknowledged[p.entry.path];
-        options.onProgress?.(++done, toOverwrite.length);
-      });
-      updatedCount = toOverwrite.length;
+      try {
+        await parallelLimit(toOverwrite, DOWNLOAD_CONCURRENCY, async (p) => {
+          const written = await writeRepoFile(repoRef, workspaceFolder.uri, p.entry, p.localPath);
+          if (written.sha !== p.entry.sha) {
+            shaFixes[p.entry.path] = written.sha;
+          }
+          unconfirmed304 ||= !written.confirmed;
+          delete newAcknowledged[p.entry.path];
+          overwrittenLocalPaths.push(p.localPath);
+          options.onProgress?.(++updatedCount, toOverwrite.length);
+        });
+      } catch (err) {
+        holdError304(err);
+      }
 
       // Only acknowledge "kept" files when the review was completed — if dismissed
       // mid-review we can't tell "Keep mine" from "Escaped", so let treeEtag=undefined
@@ -551,18 +780,38 @@ export async function syncFolder(
       }
     }
 
-    if (locallyModified.length > 0) {
+    // Every locally modified file still holds the user's edits unless it was actually overwritten —
+    // kept, a failed overwrite, or never prompted because the restore hit a blocking error. Those
+    // stay visible to git.
+    const stillModified304 = (): string[] => {
+      const written = new Set(overwrittenLocalPaths);
+      return locallyModified.map((p) => p.localPath).filter((lp) => !written.has(lp));
+    };
+    const hasShaFixes = Object.keys(shaFixes).length > 0;
+    if (locallyModified.length > 0 || hasShaFixes) {
       const newState: SyncState = {
         ...state,
         repoUrl: repoRef.url,
+        files: { ...state.files, ...shaFixes },
         acknowledged: Object.keys(newAcknowledged).length > 0 ? newAcknowledged : undefined,
-        treeEtag: wasDismissed ? undefined : state.treeEtag,
+        // A failed or unconfirmed download: compare against a fresh tree next time.
+        treeEtag: wasDismissed || syncError304 || unconfirmed304 ? undefined : state.treeEtag,
       };
       await saveState(context, workspaceFolder, newState);
+      if (hasShaFixes) {
+        try {
+          setWorkspaceFiles(workspaceFolder.uri.fsPath, registryFiles304());
+        } catch (err) {
+          log(`Warning: failed to update registry: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+
+    if (locallyModified.length > 0) {
 
       // Update exclude: overwritten files go back in; kept files stay visible to git.
       try {
-        const keptLocalPaths = new Set([...toKeep.map((p) => p.localPath), ...acknowledgedLocalPaths]);
+        const keptLocalPaths = new Set([...stillModified304(), ...acknowledgedLocalPaths]);
         const allLocalPaths: string[] = [];
         const seen304 = new Set<string>();
         for (const [repoPath] of sortedStateEntries) {
@@ -578,11 +827,11 @@ export async function syncFolder(
     }
 
     const fileLog304: string[] = [];
-    for (const { localPath } of missing) {
+    for (const localPath of restoredLocalPaths.sort()) {
       fileLog304.push(`  ${localPath} (added)`);
     }
-    for (const p of toOverwrite) {
-      fileLog304.push(`  ${p.localPath} (updated)`);
+    for (const localPath of overwrittenLocalPaths.sort()) {
+      fileLog304.push(`  ${localPath} (updated)`);
     }
     if (!wasDismissed) {
       for (const p of toKeep) {
@@ -593,16 +842,19 @@ export async function syncFolder(
       added: addedCount,
       updated: updatedCount,
       skipped: wasDismissed ? 0 : toKeep.length,
-      upToDate: syncableCount - addedCount - locallyModified.length,
+      upToDate: syncableCount - missing.length - locallyModified.length,
       deleted: 0,
       keptDeleted: 0,
       noChanges: addedCount === 0 && updatedCount === 0,
       noFilesFound: false,
-      locallyModifiedPaths: [...toKeep.map((p) => p.localPath), ...acknowledgedLocalPaths],
+      locallyModifiedPaths: [...stillModified304(), ...acknowledgedLocalPaths],
     };
     if (fileLog304.length > 0) {
       log(summarize(workspaceFolder.name, result304).replace(/\.$/, ":"));
       fileLog304.forEach((line) => log(line));
+    }
+    if (syncError304) {
+      throw syncError304;
     }
     return result304;
   }
@@ -772,6 +1024,7 @@ export async function syncFolder(
     treeEtag: tree.etag,
     managedSetKey: currentManagedSetKey,
     files: { ...state.files },
+    symlinks: entries.filter((e) => e.mode === SYMLINK_MODE).map((e) => e.path),
   };
   // Skipped-as-unreadable entries never reach that loop, so carry their acknowledgement here
   // or the user is re-prompted for a "Keep mine" decision they already made.
@@ -785,6 +1038,10 @@ export async function syncFolder(
 
   const fileLog: string[] = [];
   const toWrite: PlannedFile[] = [];
+  // Repo paths whose write hasn't succeeded; a loser sharing its local path stays tracked.
+  const unwritten = new Set<string>();
+  // Set when a file was written without confirming it's the current version (see downloadVerified).
+  let unconfirmedWrite = false;
   for (const p of planned) {
     if (p.classification === "up-to-date") {
       result.upToDate++;
@@ -811,6 +1068,7 @@ export async function syncFolder(
       newState.files[p.entry.path] = p.entry.sha;
     } else {
       toWrite.push(p);
+      unwritten.add(p.entry.path);
     }
   }
 
@@ -819,10 +1077,13 @@ export async function syncFolder(
   try {
     let writeProgress = 0;
     await parallelLimit(toWrite, DOWNLOAD_CONCURRENCY, async (p) => {
-      await writeRepoFile(repoRef, workspaceFolder.uri, p.entry.path, p.localPath);
+      const written = await writeRepoFile(repoRef, workspaceFolder.uri, p.entry, p.localPath);
       options.onProgress?.(++writeProgress, toWrite.length);
-      // The tree API already returned the blob SHA, so don't recompute it.
-      newState.files[p.entry.path] = p.entry.sha;
+      // Recorded as written, so later syncs compare the file against what's on disk — except a
+      // symlink, which keeps its tree SHA as it always has (see downloadVerified).
+      newState.files[p.entry.path] = written.sha;
+      unconfirmedWrite ||= !written.confirmed;
+      unwritten.delete(p.entry.path);
       if (p.classification === "new") {
         result.added++;
         fileLog.push(`  ${p.localPath} (added)`);
@@ -845,7 +1106,7 @@ export async function syncFolder(
       continue;
     }
     const winner = plannedMap.get(localPath);
-    if (!winner || newState.files[winner.entry.path] === winner.entry.sha) {
+    if (!winner || !unwritten.has(winner.entry.path)) {
       delete newState.files[loserPath];
     }
   }
@@ -950,6 +1211,7 @@ export async function syncFolder(
     wasDismissed ||
     deleteWasDismissed ||
     syncError ||
+    unconfirmedWrite ||
     unreadableLocalPaths.size > 0 ||
     removalIncomplete
   ) {
@@ -1234,7 +1496,20 @@ async function showFileDiff(
   repoRef: RepoRef,
   workspaceFolder: vscode.WorkspaceFolder
 ): Promise<void> {
-  const bytes = await getRawFile(repoRef, c.entry.path);
+  let bytes: Buffer;
+  try {
+    bytes = (await downloadVerified(repoRef, c.entry)).bytes;
+  } catch (err) {
+    if (!(err instanceof DeferredFileError)) {
+      throw err;
+    }
+    // Only for display: the repository moved on since this sync's tree, so compare against
+    // the latest version fetched rather than showing no diff at all.
+    if (!err.latest) {
+      throw new Error(`Couldn't load the repository version of ${c.localPath} right now — try Show diff again after the next sync.`);
+    }
+    bytes = err.latest;
+  }
   cacheRemoteContent(c.localPath, bytes);
   const localUri = vscode.Uri.joinPath(workspaceFolder.uri, c.localPath);
   const remoteUri = remoteDocUri(c.localPath);
