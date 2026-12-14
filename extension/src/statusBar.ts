@@ -7,6 +7,8 @@ let lastSyncSuccessAt: number | undefined;
 // Last state passed to setStatus, so the post-sync-failure overlay can re-render without losing it.
 let lastStatusState: StatusState = "idle";
 let lastStatusDetail: string | undefined;
+/** Files currently managed across open folders, shown in the idle tooltip. */
+let managedFileCount = 0;
 // Folder keys whose last post-sync command failed. Shown persistently in the status bar
 // (a fast-sync toast can be missed), retried by a manual Sync Now, and cleared when the
 // command next succeeds. Persisted in workspaceState so it survives a window reload.
@@ -27,6 +29,23 @@ function relativeTime(ms: number): string {
 }
 
 /**
+ * Absolute time for the tooltip, which is only re-rendered on a state change — a relative
+ * "just now" would go stale while the tooltip still shows it.
+ */
+function clockTime(ms: number): string {
+  const d = new Date(ms);
+  const locale = vscode.env.language;
+  const time = d.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+  return d.toDateString() === new Date().toDateString()
+    ? time
+    : `${d.toLocaleDateString(locale, { month: "short", day: "numeric" })} ${time}`;
+}
+
+function label(state: string): vscode.AccessibilityInformation {
+  return { label: `AI Setup Sync: ${state}` };
+}
+
+/**
  * Creates and shows the status bar item, and restores persisted post-sync failures so the
  * warning (and the Sync Now retry) survive a window reload.
  */
@@ -35,6 +54,7 @@ export function initStatusBar(context: vscode.ExtensionContext, command: string)
     postSyncFailedFolders.add(key);
   }
   statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+  statusBar.name = "AI Setup Sync";
   statusBar.command = command;
   statusBar.show();
   context.subscriptions.push(statusBar);
@@ -52,6 +72,7 @@ export function setStatus(state: StatusState, detail?: string): void {
     statusBar.text = "$(warning) AI Setup Sync";
     statusBar.tooltip = "AI Setup Sync: the Post Sync Command failed.\nClick for actions.";
     statusBar.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground");
+    statusBar.accessibilityInformation = label("post sync command failed");
     return;
   }
   switch (state) {
@@ -59,29 +80,62 @@ export function setStatus(state: StatusState, detail?: string): void {
       statusBar.text = "$(sync~spin) AI Setup Sync";
       statusBar.tooltip = "Syncing";
       statusBar.backgroundColor = undefined;
+      statusBar.accessibilityInformation = label("syncing");
       break;
     case "error":
       statusBar.text = "$(warning) AI Setup Sync";
       statusBar.tooltip = `Sync failed: ${detail ?? "unknown error"}\nClick for actions.`;
       statusBar.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground");
+      statusBar.accessibilityInformation = label("sync failed");
       break;
     case "unconfigured":
       statusBar.text = "$(gear) AI Setup Sync";
       statusBar.tooltip = "No repository configured. Click for actions.";
       statusBar.backgroundColor = undefined;
+      statusBar.accessibilityInformation = label("no repository configured");
       break;
     default:
       statusBar.text = "$(check) AI Setup Sync";
       statusBar.tooltip =
-        syncedLabel("Ready") +
-        (detail ? ` • ${detail}` : "") +
-        "\nClick for actions.";
+        [
+          lastSyncSuccessAt !== undefined ? `Synced at ${clockTime(lastSyncSuccessAt)}` : "Ready",
+          lastSyncSuccessAt !== undefined && managedFileCount > 0
+            ? `${managedFileCount} file${managedFileCount === 1 ? "" : "s"}`
+            : undefined,
+          detail,
+        ].filter(Boolean).join(" · ") + "\nClick for actions.";
       statusBar.backgroundColor = undefined;
+      statusBar.accessibilityInformation = label(lastSyncSuccessAt !== undefined ? "synced" : "ready");
+  }
+}
+
+/** Re-renders the current state, e.g. on window focus so the tooltip's date can't go stale. */
+export function refreshStatus(): void {
+  setStatus(lastStatusState, lastStatusDetail);
+}
+
+/** Updates the managed-file count shown in the idle tooltip. */
+export function setManagedFileCount(count: number): void {
+  if (count !== managedFileCount) {
+    managedFileCount = count;
+    setStatus(lastStatusState, lastStatusDetail);
   }
 }
 
 export function markSyncSuccess(): void {
   lastSyncSuccessAt = Date.now();
+}
+
+/**
+ * Forgets the last successful sync when the repository or branch changes, so the tooltip
+ * and menu don't attribute the previous source's sync time and file count to the new one.
+ */
+export function forgetLastSync(): void {
+  lastSyncSuccessAt = undefined;
+}
+
+export function currentStatus(): StatusState {
+  return lastStatusState;
 }
 
 /** "Synced 5m ago", or `fallback` if no sync has succeeded this session. */

@@ -8,7 +8,7 @@ import { localizeStateFiles, toastSummary, syncFolder, PartialSyncError, withIgn
 import { REMOTE_SCHEME, remoteContentProvider } from "./remoteContent";
 import { deleteToken, getToken, getTokenHost, setToken } from "./token";
 import { CONFIG, inspectRepository, readSettings } from "./settings";
-import { initStatusBar, markSyncSuccess, setStatus, syncedLabel } from "./statusBar";
+import { currentStatus, forgetLastSync, initStatusBar, markSyncSuccess, refreshStatus, setManagedFileCount, setStatus, syncedLabel } from "./statusBar";
 import { acquireSync, isSyncing, releaseSync } from "./syncLock";
 import { anyPostSyncCommandConfigured, runPostSyncCommandNow, runPostSyncCommands } from "./postSync";
 import { disposeAllWatchers, refreshWatcher } from "./watcher";
@@ -72,26 +72,40 @@ function createSyncProgress(): {
   return { onProgress, finish };
 }
 
-/** Total count of files this extension is currently managing across open workspace folders. */
-function syncedFileCount(): number {
+/**
+ * Total count of files this extension is currently managing across open workspace folders.
+ * Falls back to saved state like Remove Synced Files does, so the two agree on "nothing to remove".
+ */
+function syncedFileCount(context: vscode.ExtensionContext): number {
   const reg = readRegistry();
   let total = 0;
   for (const folder of vscode.workspace.workspaceFolders ?? []) {
-    total += Object.keys(reg.workspaces[folder.uri.fsPath]?.files ?? {}).length;
+    total += Object.keys(reg.workspaces[folder.uri.fsPath]?.files ?? getState(context, folder).files).length;
   }
   return total;
+}
+
+/**
+ * Refreshes the context keys that hide inapplicable commands from the Command Palette,
+ * and the file count in the status-bar tooltip. Called whenever either could change.
+ */
+function refreshContextKeys(context: vscode.ExtensionContext): void {
+  const count = syncedFileCount(context);
+  void vscode.commands.executeCommand("setContext", `${CONFIG}.hasSyncedFiles`, count > 0);
+  void vscode.commands.executeCommand("setContext", `${CONFIG}.hasPostSyncCommand`, anyPostSyncCommandConfigured());
+  setManagedFileCount(count);
 }
 
 /** Opens the status-bar action menu — the extension's main interactive surface. */
 async function showMenu(context: vscode.ExtensionContext): Promise<void> {
   const settings = readSettings();
 
+  const count = syncedFileCount(context);
   let detail: string;
   if (!settings.repository) {
     detail = "No repository configured";
   } else {
     const slug = parseRepo(settings.repository);
-    const count = syncedFileCount();
     const when = syncedLabel("Not synced yet");
     const files = count > 0 ? ` · ${count} file${count === 1 ? "" : "s"}` : "";
     const from = slug ? ` from ${slug}` : "";
@@ -125,11 +139,13 @@ async function showMenu(context: vscode.ExtensionContext): Promise<void> {
       description: "Repository, branch, target folders, path mappings",
       run: () => vscode.commands.executeCommand("workbench.action.openSettings", `@ext:${context.extension.id}`),
     },
-    {
-      label: "$(trash) Remove Synced Files",
-      description: "Delete files this extension has synced",
-      run: () => removeSyncedFiles(context),
-    },
+    ...(count > 0
+      ? [{
+          label: "$(trash) Remove Synced Files",
+          description: "Delete files this extension has synced",
+          run: () => removeSyncedFiles(context),
+        }]
+      : []),
     {
       label: "$(key) Set GitHub Token",
       description: "For private repos, SSO orgs, or Enterprise",
@@ -453,7 +469,7 @@ async function runSync(
 
     markSyncSuccess();
     rateLimitedUntil = 0; // we got through; clear any backoff
-    setStatus("idle", settings.repository);
+    setStatus("idle", parseRepo(settings.repository) ?? settings.repository);
     if (noFilesFound) {
       void vscode.window.showWarningMessage(
         `AI Setup Sync: No files found to sync. Check that "${settings.branch}" is the correct branch and that the paths in Target Folders exist in your repo.`,
@@ -525,6 +541,7 @@ async function runSync(
     await runPostSyncCommands(context, folders, changedFolders, interactive);
   } finally {
     releaseSync();
+    refreshContextKeys(context);
   }
 }
 
@@ -562,6 +579,7 @@ async function removeSyncedFiles(context: vscode.ExtensionContext): Promise<void
     await removeSyncedFilesLocked(context, folders);
   } finally {
     releaseSync();
+    refreshContextKeys(context);
   }
 }
 
@@ -675,7 +693,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   log(`Activated. Source: ${settings.repository || "(unconfigured)"}@${settings.branch}.`);
 
   initStatusBar(context, `${CONFIG}.showMenu`);
-  setStatus(settings.repository ? "idle" : "unconfigured");
+  setStatus(settings.repository ? "idle" : "unconfigured", parseRepo(settings.repository) ?? undefined);
+  refreshContextKeys(context);
   context.subscriptions.push({ dispose: disposeAllWatchers });
 
   context.subscriptions.push(
@@ -755,11 +774,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       if (!state.focused) {
         return;
       }
+      refreshStatus(); // re-render the tooltip so a sync from before midnight shows its date
       if (lastSyncAttemptAt && Date.now() - lastSyncAttemptAt < FOCUS_RESYNC_MIN_MS) {
         return;
       }
       void runSync(context, false);
     })
+  );
+
+  // Adding or removing a folder changes which synced files and post-sync commands apply.
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeWorkspaceFolders(() => refreshContextKeys(context)),
+    // Trust unlocks the restricted postSyncCommand setting, which changes hasPostSyncCommand.
+    vscode.workspace.onDidGrantWorkspaceTrust(() => refreshContextKeys(context))
   );
 
   // React to setting changes: refresh the status bar so first-time setup doesn't stay stuck
@@ -789,9 +816,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         return;
       }
       const s = readSettings();
-      if (!isSyncing()) {
-        setStatus(s.repository ? "idle" : "unconfigured");
+      if (e.affectsConfiguration(`${CONFIG}.repository`) || e.affectsConfiguration(`${CONFIG}.branch`)) {
+        forgetLastSync();
       }
+      // Keep a sync error visible: an unrelated setting change (e.g. postSyncCommand) must not
+      // turn it into a green check. A content change re-syncs below and sets the real outcome.
+      if (!isSyncing() && !(s.repository && currentStatus() === "error")) {
+        setStatus(s.repository ? "idle" : "unconfigured", parseRepo(s.repository) ?? undefined);
+      }
+      refreshContextKeys(context);
       if (!CONTENT_KEYS.some((k) => e.affectsConfiguration(`${CONFIG}.${k}`))) {
         return;
       }

@@ -148,8 +148,8 @@ export function anyPostSyncCommandConfigured(): boolean {
  * as changed so each command is considered regardless of file changes.
  */
 export async function runPostSyncCommandNow(context: vscode.ExtensionContext): Promise<void> {
-  // The Command Palette runs this regardless of config (unlike the menu item, which is
-  // hidden when unset), so guide the user rather than silently doing nothing.
+  // The palette and menu hide this when unset, but a keybinding or another extension can
+  // still invoke it — guide the user rather than silently doing nothing.
   if (!anyPostSyncCommandConfigured()) {
     void vscode.window
       .showInformationMessage("AI Setup Sync: No Post Sync Command configured.", "Open Settings")

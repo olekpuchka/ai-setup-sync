@@ -2,7 +2,7 @@
   "name": "ai-setup-sync",
   "displayName": "AI Setup Sync",
   "description": "Syncs AI setup files and MCP configs (Claude Code, Copilot, Cursor, Codex, Antigravity and more) from a GitHub repo into every project automatically.",
-  "version": "1.8.9",
+  "version": "1.8.10",
   "publisher": "olekpuchka",
   "author": {
     "name": "Olek Puchka"
@@ -92,6 +92,22 @@
         "category": "AI Setup Sync"
       }
     ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "aiSetupSync.syncNow",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "aiSetupSync.runPostSyncCommand",
+          "when": "aiSetupSync.hasPostSyncCommand"
+        },
+        {
+          "command": "aiSetupSync.removeSyncedFiles",
+          "when": "aiSetupSync.hasSyncedFiles"
+        }
+      ]
+    },
     "configuration": {
       "title": "AI Setup Sync",
       "properties": {

@@ -50,7 +50,7 @@ with esbuild, which doesn't type-check, so both also run `tsc`: `compile` stops 
 ```
 extension/
 ├── src/
-│   ├── extension.ts      — activation, command registration, action menu, sync triggers (startup/focus/settings)
+│   ├── extension.ts      — activation, command registration, action menu, command-visibility context keys, sync triggers (startup/focus/settings)
 │   ├── sync.ts           — core sync logic: diff, conflict resolution, write, deletion
 │   ├── syncLock.ts       — single lock shared by syncs and post-sync commands
 │   ├── settings.ts       — typed reader for the aiSetupSync.* configuration
@@ -58,7 +58,7 @@ extension/
 │   ├── token.ts          — SecretStorage helpers for the GitHub PAT
 │   ├── state.ts          — per-workspace persisted SHA map (globalState)
 │   ├── registry.ts       — cross-workspace file registry (for uninstall hook)
-│   ├── statusBar.ts      — status-bar item state, including post-sync failure tracking
+│   ├── statusBar.ts      — status-bar item state and tooltip, including post-sync failure tracking
 │   ├── postSync.ts       — post-sync command execution, trust + approval prompts
 │   ├── watcher.ts        — watches managed files, un-excludes them from git when edited
 │   ├── cleanup.ts        — file removal logic (shared with the uninstall script)

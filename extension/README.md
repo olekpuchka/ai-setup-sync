@@ -366,8 +366,10 @@ deletions are removed automatically.
 ## Status bar
 
 Look for **AI Setup Sync** in the status bar (bottom-right of the VS Code window). It shows sync
-state at a glance; click it to open the **action menu** (Sync Now, Show Log, Open Settings, Remove
-Synced Files, Set GitHub Token). Sync Now is the first item, so a click + Enter syncs immediately.
+state at a glance; hover for when it last synced, how many files are synced, and from which
+repository. Click it to open the **action menu** (Sync Now, Show Log, Open Settings, Set GitHub
+Token, plus Remove Synced Files and Run Post Sync Command when they apply). Sync Now is the first
+item, so a click + Enter syncs immediately.
 
 | Indicator | Meaning |
 | --- | --- |
@@ -383,15 +385,17 @@ stay silent.
 ## Commands
 
 Every action is available from the status-bar **action menu** and from the command palette
-(`Ctrl+Shift+P` / `Cmd+Shift+P`) under the **AI Setup Sync** category.
+(`Ctrl+Shift+P` / `Cmd+Shift+P`) under the **AI Setup Sync** category. Actions that have nothing to
+do are hidden until they apply — for example, **Remove Synced Files** appears once something has
+been synced.
 
 | Action | Description |
 | --- | --- |
-| **Sync Now** | Sync immediately. |
-| **Run Post Sync Command** | Run the configured [post-sync command](#post-sync-command) without waiting for a sync. The status-bar menu lists it only when one is configured. |
+| **Sync Now** | Sync immediately. Listed in the Command Palette once a folder is open. |
+| **Run Post Sync Command** | Run the configured [post-sync command](#post-sync-command) without waiting for a sync. Listed only when one is configured. |
 | **Show Log** | Open the **AI Setup Sync** output channel. |
 | **Open Settings** | Open the extension's settings. |
-| **Remove Synced Files** | Delete synced files from the project (local edits are preserved). |
+| **Remove Synced Files** | Delete synced files from the project (local edits are preserved). Listed only when files have been synced. |
 | **Set GitHub Token** | Securely store a GitHub PAT in the OS keychain — needed for private, SAML SSO, and Enterprise Server repos. See [Setting up your repository](#setting-up-your-repository) for token requirements. Submit empty to clear. |
 
 Activity is logged to the **AI Setup Sync** output channel (Output panel → dropdown, or **Show

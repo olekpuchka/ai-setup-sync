@@ -4,6 +4,21 @@ All notable changes to the **AI Setup Sync** extension are documented here.
 
 ---
 
+## [1.8.10] — 2026-12-15
+
+### Changed
+
+- **Commands appear only when they can run** — the Command Palette no longer offers **Remove Synced Files** when nothing is synced, **Run Post Sync Command** when none is configured, or **Sync Now** in a window with no folder open. The status-bar menu also hides **Remove Synced Files** when there's nothing to remove.
+- **More useful status-bar tooltip** — it now shows when the last sync finished, how many files are synced, and the repository (`Synced at 14:32 · 42 files · your-org/your-repo`). The time is shown as a clock time because the tooltip isn't refreshed while open, so "just now" could stay on screen for hours.
+- **Status bar works with screen readers** — the item announces its state (for example "AI Setup Sync: syncing" or "sync failed") instead of its icon name, and is labelled **AI Setup Sync** in the status bar's right-click menu.
+
+### Fixed
+
+- **A failed sync stays visible after a settings change** — changing any AI Setup Sync setting after a failed sync turned the status-bar warning back into a check mark, hiding the failure until the next sync. The warning now stays until a sync succeeds.
+- **No outdated sync details after switching source** — after you change the repository or branch, the tooltip and action menu no longer show the previous source's sync time and file count; they show it as not yet synced until the new source syncs.
+
+---
+
 ## [1.8.9] — 2026-12-13
 
 ### Fixed
